@@ -32,6 +32,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include "Kernel.h"
 #include "Pump.h"
@@ -207,7 +208,6 @@ static int unflag_th(uint64_t th, int allow_unmarked) {
         L(@"[INJ] thread is not inside an exception (options 0x%llx)", q); return -1; }
     return kw("exception mark", a, q & ~0x8000ull);
 }
-static int unflag(void) { return unflag_th(g_X, g_target != nil); }
 static int slow_reply_to(uint64_t th, const exc_state_msg *cur, const rstate *st, int allow_unmarked, int skip_unflag) {
     if (!skip_unflag && unflag_th(th, allow_unmarked)) return -1;
     exc_state_reply r; memset(&r, 0, sizeof r); r.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0); r.h.msgh_size = sizeof r;
@@ -1128,8 +1128,11 @@ static void os_kernel_hook(void) {
         char pth[256] = {0};
         int path_ok = 0;
         if (req->bundle_id && *req->bundle_id) {
-            id px = [NSClassFromString(@"LSApplicationProxy") performSelector:NSSelectorFromString(@"applicationProxyForIdentifier:") withObject:@(req->bundle_id)];
-            NSURL *u = [px respondsToSelector:NSSelectorFromString(@"dataContainerURL")] ? [px performSelector:NSSelectorFromString(@"dataContainerURL")] : nil;
+            Class proxyCls = NSClassFromString(@"LSApplicationProxy");
+            SEL appSel = sel_registerName("applicationProxyForIdentifier:");
+            SEL urlSel = sel_registerName("dataContainerURL");
+            id px = proxyCls && [proxyCls respondsToSelector:appSel] ? ((id (*)(Class, SEL, id))objc_msgSend)(proxyCls, appSel, @(req->bundle_id)) : nil;
+            NSURL *u = [px respondsToSelector:urlSel] ? ((NSURL *(*)(id, SEL))objc_msgSend)(px, urlSel) : nil;
             if (u.path.length) {
                 NSString *c = [u.path hasPrefix:@"/private"] ? u.path : [@"/private" stringByAppendingString:u.path];
                 NSString *td = [c stringByAppendingPathComponent:@"tmp"];
@@ -1212,7 +1215,10 @@ void inject_oneshot_close(inj_oneshot_t *ctx) {
     if (ctx->pump.L && ctx->pump.L != MAP_FAILED) munmap(ctx->pump.L, PUMP_SIZE);
     if (ctx->pump.fd > 0) close(ctx->pump.fd);
     if (ctx->shared_path[0]) unlink(ctx->shared_path);
-    if (ctx->excport != MACH_PORT_NULL) mach_port_destroy(mach_task_self(), ctx->excport);
+    if (ctx->excport != MACH_PORT_NULL) {
+        mach_port_deallocate(mach_task_self(), ctx->excport);
+        mach_port_mod_refs(mach_task_self(), ctx->excport, MACH_PORT_RIGHT_RECEIVE, -1);
+    }
     memset(ctx, 0, sizeof *ctx);
 }
 #endif

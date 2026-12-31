@@ -123,11 +123,11 @@ NSString *carplaysiri_status_message(CarPlaySiriStatus status) {
     switch (status) {
         case CarPlaySiriStatusApplied:
             return T(@"CarPlay works without Siri until the car disconnects.");
-        case CarPlaySiriNotConnected:
+        case CarPlaySiriStatusNotConnected:
             return T(@"CarPlay is not running right now. Connect to your car so the display shows CarPlay Not Available, then tap again.");
-        case CarPlaySiriUnsupported:
+        case CarPlaySiriStatusUnsupported:
             return T(@"This iOS version has no CarPlay Siri check jinsb knows.");
-        case CarPlaySiriFailed:
+        case CarPlaySiriStatusFailed:
             return T(@"Could not attach to CarPlay. Check the Log tab for details.");
     }
 }
@@ -141,8 +141,7 @@ void carplaysiri_apply(void (^done)(CarPlaySiriStatus status, NSString *message)
         });
     };
 
-    if ([(id)MainViewController.shared respondsToSelector:@selector(busy)] &&
-        [[MainViewController.shared valueForKey:@"busy"] boolValue]) {
+    if ([MainViewController.shared busy]) {
         dispatch_async(dispatch_get_main_queue(), ^{
             NSString *msg = T(@"Wait for the current injection to finish first.");
             if (done) done(CarPlaySiriStatusFailed, msg);
