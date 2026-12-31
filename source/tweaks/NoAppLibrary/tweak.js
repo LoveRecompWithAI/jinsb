@@ -3,12 +3,18 @@ function has(obj, sel) {
   try { return !!(obj && obj.respondsToSelector_(sel)); } catch (e) { return false; }
 }
 
-const restoredWeak = [];
+const guardedTargets = [];
+const guardedSels = [];
 function guardGone(obj, sel, arg) {
   if (!obj) return;
-  const tag = String(obj) + "|" + sel;
-  if (restoredWeak.indexOf(tag) >= 0) return;
-  restoredWeak.push(tag);
+  let idx = guardedTargets.indexOf(obj);
+  if (idx < 0) {
+    idx = guardedTargets.length;
+    guardedTargets.push(obj);
+    guardedSels.push([]);
+  }
+  if (guardedSels[idx].indexOf(sel) >= 0) return;
+  guardedSels[idx].push(sel);
   whenGone(obj, sel, arg);
 }
 
@@ -17,6 +23,7 @@ const savedTrailingArrays = [];
 const savedTrailingSingle = [];
 let savedOverlayController = null;
 let haveSavedOverlay = false;
+let fallbackHooksInstalled = false;
 
 function saveEntry(list, target, value) {
   for (const item of list) {
@@ -36,15 +43,27 @@ function takeEntry(list, target) {
   return undefined;
 }
 
-always("SBIconController", "isAppLibrarySupported", 0);
-always("SBIconController", "isAppLibraryAllowed", 0);
-always("SBIconController", "libraryViewControllersForIconManager:", 0);
-always("SBHIconManager", "isAppLibrarySupported", 0);
-always("SBHIconManager", "isAppLibraryAllowed", 0);
-always("SBHIconManager", "canPresentOverscrollLibraryForPageTransition", 0);
-always("SBRootFolderView", "_trailingCustomPageCount", 0);
-always("SBRootFolderView", "_trailingCustomViewShouldBeIndicatedInPageControl", 0);
-always("SBRootFolderView", "trailingCustomPageCount", 0);
+const iosMajor = parseInt((typeof device !== "undefined" && device && device.system) ? String(device.system) : "0", 10) || 0;
+if (iosMajor > 0 && iosMajor < 18) {
+  always("SBIconController", "isAppLibrarySupported", 0);
+  always("SBIconController", "isAppLibraryAllowed", 0);
+  always("SBIconController", "libraryViewControllersForIconManager:", 0);
+  always("SBHIconManager", "isAppLibrarySupported", 0);
+  always("SBHIconManager", "isAppLibraryAllowed", 0);
+  always("SBHIconManager", "canPresentOverscrollLibraryForPageTransition", 0);
+  always("SBRootFolderView", "_trailingCustomPageCount", 0);
+  always("SBRootFolderView", "_trailingCustomViewShouldBeIndicatedInPageControl", 0);
+  always("SBRootFolderView", "trailingCustomPageCount", 0);
+}
+
+function installFallbackGates() {
+  if (fallbackHooksInstalled) return;
+  fallbackHooksInstalled = true;
+  always("SBHIconManager", "canPresentOverscrollLibraryForPageTransition", 0);
+  always("SBRootFolderView", "_trailingCustomPageCount", 0);
+  always("SBRootFolderView", "_trailingCustomViewShouldBeIndicatedInPageControl", 0);
+  always("SBRootFolderView", "trailingCustomPageCount", 0);
+}
 
 function applyFlags(obj, on) {
   if (!obj) return;
@@ -62,12 +81,9 @@ function applyFlags(obj, on) {
   }
 }
 
-function applyTrailingTarget(target, on) {
-  if (!target) return;
-  if (has(target, "setTrailingCustomViewPageHidden:")) {
-    try { target.setTrailingCustomViewPageHidden_(!!on); } catch (e) {}
-    guardGone(target, "setTrailingCustomViewPageHidden:", 0);
-  }
+function applyPluralTarget(target, on) {
+  let ok = false;
+  if (!target) return false;
   if (has(target, "setTrailingCustomViewControllers:")) {
     if (on) {
       if (has(target, "trailingCustomViewControllers")) {
@@ -76,14 +92,38 @@ function applyTrailingTarget(target, on) {
           if (prev && prev.length) saveEntry(savedTrailingArrays, target, prev);
         } catch (e) {}
       }
-      try { target.setTrailingCustomViewControllers_([]); } catch (e) {}
+      try { target.setTrailingCustomViewControllers_([]); ok = true; } catch (e) {}
     } else {
       const prev = takeEntry(savedTrailingArrays, target);
       if (prev) {
-        try { target.setTrailingCustomViewControllers_(prev); } catch (e) {}
+        try { target.setTrailingCustomViewControllers_(prev); ok = true; } catch (e) {}
+      }
+    }
+  } else if (has(target, "_setTrailingCustomViewControllers:")) {
+    if (on) {
+      if (has(target, "trailingCustomViewControllers")) {
+        try {
+          const prev = target.trailingCustomViewControllers();
+          if (prev && prev.length) saveEntry(savedTrailingArrays, target, prev);
+        } catch (e) {}
+      }
+      try { target._setTrailingCustomViewControllers_([]); ok = true; } catch (e) {}
+    } else {
+      const prev = takeEntry(savedTrailingArrays, target);
+      if (prev) {
+        try { target._setTrailingCustomViewControllers_(prev); ok = true; } catch (e) {}
       }
     }
   }
+  if (has(target, "setTrailingCustomViewPageHidden:")) {
+    try { target.setTrailingCustomViewPageHidden_(!!on); } catch (e) {}
+    guardGone(target, "setTrailingCustomViewPageHidden:", 0);
+  }
+  return ok;
+}
+
+function applySingularTarget(target, on) {
+  if (!target) return;
   if (has(target, "setTrailingCustomViewController:")) {
     if (on) {
       if (has(target, "trailingCustomViewController")) {
@@ -103,6 +143,7 @@ function applyTrailingTarget(target, on) {
 }
 
 function apply(on) {
+  log("apply", on);
   const icCls = cls("SBIconController");
   if (!icCls || !has(icCls, "sharedInstance")) return;
   const ctrl = icCls.sharedInstance();
@@ -111,69 +152,84 @@ function apply(on) {
   const rootView = has(rootFC, "rootFolderView") ? rootFC.rootFolderView() : null;
   const cfg = has(mgr, "configuration") ? mgr.configuration() : null;
 
-  if (mgr) {
-    if (has(mgr, "setCanPresentOverscrollLibraryForPageTransition:")) {
-      try { mgr.setCanPresentOverscrollLibraryForPageTransition_(!on); } catch (e) {}
-      guardGone(mgr, "setCanPresentOverscrollLibraryForPageTransition:", 1);
-    }
-    if (on) {
-      if (has(mgr, "setMainDisplayLibraryViewVisible:libraryViewTransitioning:")) {
-        try { mgr.setMainDisplayLibraryViewVisible_libraryViewTransitioning_(false, false); } catch (e) {}
-      } else {
-        if (has(mgr, "setMainDisplayLibraryViewVisible:")) {
-          try { mgr.setMainDisplayLibraryViewVisible_(false); } catch (e) {}
-        }
-        if (has(mgr, "setMainDisplayLibraryViewVisibilityTransitioning:")) {
-          try { mgr.setMainDisplayLibraryViewVisibilityTransitioning_(false); } catch (e) {}
-        }
-      }
-      if (has(mgr, "setOverlayLibraryViewController:")) {
-        if (!haveSavedOverlay && has(mgr, "overlayLibraryViewController")) {
-          try {
-            savedOverlayController = mgr.overlayLibraryViewController();
-            haveSavedOverlay = !!savedOverlayController;
-          } catch (e) {}
-        }
-        try { mgr.setOverlayLibraryViewController_(null); } catch (e) {}
-      }
-      if (has(mgr, "_updateOverscrollModalLibraryForScrollToPresented:")) {
-        try { mgr._updateOverscrollModalLibraryForScrollToPresented_(false); } catch (e) {}
-      }
-    } else if (haveSavedOverlay && has(mgr, "setOverlayLibraryViewController:")) {
-      try { mgr.setOverlayLibraryViewController_(savedOverlayController); } catch (e) {}
-      savedOverlayController = null;
-      haveSavedOverlay = false;
-    }
-  }
-
-  for (const t of [mgr, ctrl, cfg, rootFC, rootView]) applyFlags(t, on);
-
   const targets = [];
   if (rootFC) targets.push(rootFC);
   if (rootView) targets.push(rootView);
-  if (mgr) targets.push(mgr);
   for (const v of views("SBRootFolderView")) {
     if (targets.indexOf(v) < 0) targets.push(v);
   }
-  for (const t of targets) applyTrailingTarget(t, on);
 
-  if (rootView && has(rootView, "_updatePageControlNumberOfPages")) {
-    try { rootView._updatePageControlNumberOfPages(); } catch (e) {}
+  let pluralOk = false;
+  for (const t of targets) {
+    if (applyPluralTarget(t, on)) pluralOk = true;
   }
-  for (const v of views("SBRootFolderView")) {
-    if (v !== rootView && has(v, "_updatePageControlNumberOfPages")) {
-      try { v._updatePageControlNumberOfPages(); } catch (e) {}
+
+  const useSingular = (iosMajor > 0 && iosMajor < 18) || !pluralOk;
+  if (useSingular) {
+    if (on && iosMajor >= 18) installFallbackGates();
+    if (mgr) {
+      if (has(mgr, "setCanPresentOverscrollLibraryForPageTransition:")) {
+        try { mgr.setCanPresentOverscrollLibraryForPageTransition_(!on); } catch (e) {}
+        guardGone(mgr, "setCanPresentOverscrollLibraryForPageTransition:", 1);
+      }
+      if (on) {
+        if (has(mgr, "setMainDisplayLibraryViewVisible:libraryViewTransitioning:")) {
+          try { mgr.setMainDisplayLibraryViewVisible_libraryViewTransitioning_(false, false); } catch (e) {}
+        } else {
+          if (has(mgr, "setMainDisplayLibraryViewVisible:")) {
+            try { mgr.setMainDisplayLibraryViewVisible_(false); } catch (e) {}
+          }
+          if (has(mgr, "setMainDisplayLibraryViewVisibilityTransitioning:")) {
+            try { mgr.setMainDisplayLibraryViewVisibilityTransitioning_(false); } catch (e) {}
+          }
+        }
+        if (has(mgr, "setOverlayLibraryViewController:")) {
+          if (!haveSavedOverlay && has(mgr, "overlayLibraryViewController")) {
+            try {
+              savedOverlayController = mgr.overlayLibraryViewController();
+              haveSavedOverlay = !!savedOverlayController;
+            } catch (e) {}
+          }
+          try { mgr.setOverlayLibraryViewController_(null); } catch (e) {}
+        }
+        if (has(mgr, "_updateOverscrollModalLibraryForScrollToPresented:")) {
+          try { mgr._updateOverscrollModalLibraryForScrollToPresented_(false); } catch (e) {}
+        }
+      } else if (haveSavedOverlay && has(mgr, "setOverlayLibraryViewController:")) {
+        try { mgr.setOverlayLibraryViewController_(savedOverlayController); } catch (e) {}
+        savedOverlayController = null;
+        haveSavedOverlay = false;
+      }
+    }
+    for (const t of [mgr, ctrl, cfg, rootFC, rootView]) applyFlags(t, on);
+    for (const t of targets) applySingularTarget(t, on);
+    if (mgr) applySingularTarget(mgr, on);
+
+    if (rootView && has(rootView, "_updatePageControlNumberOfPages")) {
+      try { rootView._updatePageControlNumberOfPages(); } catch (e) {}
+    }
+    for (const v of views("SBRootFolderView")) {
+      if (v !== rootView && has(v, "_updatePageControlNumberOfPages")) {
+        try { v._updatePageControlNumberOfPages(); } catch (e) {}
+      }
+    }
+    if (mgr) {
+      if (has(mgr, "setNeedsRelayout:")) {
+        try { mgr.setNeedsRelayout_(true); } catch (e) {}
+      }
+      if (has(mgr, "layoutIconListsWithAnimationType:forceRelayout:")) {
+        try { mgr.layoutIconListsWithAnimationType_forceRelayout_(0, true); } catch (e) {}
+      } else if (has(mgr, "relayout")) {
+        try { mgr.relayout(); } catch (e) {}
+      }
     }
   }
-  if (mgr) {
-    if (has(mgr, "setNeedsRelayout:")) {
-      try { mgr.setNeedsRelayout_(true); } catch (e) {}
-    }
-    if (has(mgr, "layoutIconListsWithAnimationType:forceRelayout:")) {
-      try { mgr.layoutIconListsWithAnimationType_forceRelayout_(0, true); } catch (e) {}
-    } else if (has(mgr, "relayout")) {
-      try { mgr.relayout(); } catch (e) {}
-    }
+
+  if (rootFC && has(rootFC, "currentIconListView")) {
+    try {
+      const curList = rootFC.currentIconListView();
+      if (has(curList, "setNeedsLayout")) curList.setNeedsLayout();
+    } catch (e) {}
   }
   if (rootView && has(rootView, "setNeedsLayout")) {
     try { rootView.setNeedsLayout(); } catch (e) {}
@@ -181,7 +237,7 @@ function apply(on) {
   if (rootFC && has(rootFC, "view")) {
     try {
       const fcView = rootFC.view();
-      if (has(fcView, "setNeedsLayout")) fcView.setNeedsLayout();
+      if (fcView !== rootView && has(fcView, "setNeedsLayout")) fcView.setNeedsLayout();
     } catch (e) {}
   }
 }
@@ -193,7 +249,8 @@ every(5, () => {
   let need = false;
   for (const v of views("SBRootFolderView")) {
     try {
-      if (has(v, "isTrailingCustomViewPageHidden") && !v.isTrailingCustomViewPageHidden()) need = true;
+      if (has(v, "trailingCustomViewControllers") && v.trailingCustomViewControllers().length > 0) need = true;
+      else if (has(v, "isTrailingCustomViewPageHidden") && !v.isTrailingCustomViewPageHidden()) need = true;
       else if (has(v, "_trailingCustomPageCount") && v._trailingCustomPageCount() > 0) need = true;
     } catch (e) {}
   }

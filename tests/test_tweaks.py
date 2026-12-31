@@ -53,6 +53,7 @@ class JinsbTweaksTests(unittest.TestCase):
     def test_no_app_library_hooks_and_live_toggle(self):
         js = read("source/tweaks/NoAppLibrary/tweak.js")
         for sym in (
+            'iosMajor > 0 && iosMajor < 18',
             'always("SBIconController", "isAppLibrarySupported", 0)',
             'always("SBIconController", "isAppLibraryAllowed", 0)',
             'always("SBIconController", "libraryViewControllersForIconManager:", 0)',
@@ -60,14 +61,18 @@ class JinsbTweaksTests(unittest.TestCase):
             'always("SBRootFolderView", "_trailingCustomViewShouldBeIndicatedInPageControl", 0)',
             "setTrailingCustomViewPageHidden:",
             "setTrailingCustomViewControllers:",
+            "applyPluralTarget(",
+            "useSingular",
             "setCanPresentOverscrollLibraryForPageTransition:",
             "_updatePageControlNumberOfPages",
             "setNeedsRelayout:",
             "layoutIconListsWithAnimationType:forceRelayout:",
+            "guardedTargets.indexOf(obj)",
             "onSwitch(",
             "whenGone(",
         ):
             self.assertIn(sym, js)
+        self.assertNotIn("String(obj)", js)
 
     def test_no_today_view_hooks_and_live_toggle(self):
         js = read("source/tweaks/NoTodayView/tweak.js")
@@ -83,10 +88,12 @@ class JinsbTweaksTests(unittest.TestCase):
             "_updatePageControlNumberOfPages",
             "setNeedsRelayout:",
             "layoutIconListsWithAnimationType:forceRelayout:",
+            "guardedTargets.indexOf(obj)",
             "onSwitch(",
             "whenGone(",
         ):
             self.assertIn(sym, js)
+        self.assertNotIn("String(obj)", js)
 
     def test_fastlockx_native_engine_and_nc_guard(self):
         src = read("jinsb/FastLockX.m")
@@ -99,6 +106,8 @@ class JinsbTweaksTests(unittest.TestCase):
         self.assertIn("_protocol_getMethodTypeEncoding", src)
         self.assertIn("SBFUserAuthenticationStateDidChangeNotification", src)
         self.assertIn("sharedInstanceForMainDisplayIfExists", src)
+        self.assertIn("rl_m_retained", src)
+        self.assertIn("rl_release_later", src)
 
         script = read("jinsb/Script.m")
         self.assertIn('#ifndef RL_APP_ENGINE', script)
@@ -109,6 +118,25 @@ class JinsbTweaksTests(unittest.TestCase):
         tjs = read("source/tweaks/FastLockX/tweak.js")
         self.assertIn("__flxApply(active, pulse, retry)", tjs)
 
+    def test_persistent_fsync_logging_and_debug_ci(self):
+        vc = read("jinsb/ViewController.m")
+        for sym in (
+            "fsync(fd)",
+            "F_FULLFSYNC",
+            "load_saved_log_tail",
+            "=== previous log restored ===",
+            "[INJ] starting injection",
+            "rl_keepalive();",
+        ):
+            self.assertIn(sym, vc)
+        script = read("jinsb/Script.m")
+        self.assertIn("inj_there((uint64_t)entry)", script)
+        self.assertIn("method_getImplementation", script)
+        wf = read(".github/workflows/build.yml")
+        self.assertIn("-configuration Debug", wf)
+        self.assertIn("Debug-iphoneos", wf)
+        self.assertNotIn("-configuration Release", wf)
+
     def test_carplay_siri_isolation_and_ui(self):
         inject_h = read("jinsb/Inject.h")
         self.assertIn("inject_oneshot_open", inject_h)
@@ -116,6 +144,7 @@ class JinsbTweaksTests(unittest.TestCase):
         self.assertIn("g_os_sg", inject_m)
         self.assertIn("_CS_DARWIN_USER_TEMP_DIR", inject_m)
         self.assertIn("thread_set_exception_ports", inject_m)
+        self.assertIn("out->not_found = nf;", inject_m)
 
         pump_h = read("jinsb/Pump.h")
         self.assertIn("has_custom", pump_h)

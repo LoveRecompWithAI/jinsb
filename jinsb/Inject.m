@@ -1023,7 +1023,10 @@ static void os_kernel_hook(void) {
         Q = fc_strip(k64(TT + at));
         if (kp_ok(Q) && ((Q ^ R) & 0x00ffffffffffffffull) && !kr(Q + 0x38, t, 16)) delta = (int64_t)(t[0] + t[1] - own);
     }
-    if ((delta & 0x3fff) || delta >= 0x100000000ll || delta <= -0x100000000ll) { req->rc = -1; return; }
+    if ((delta & 0x3fff) || delta >= 0x100000000ll || delta <= -0x100000000ll) {
+        L(@"[INJ] oneshot: shared cache delta out of range (0x%llx) for %s", (uint64_t)delta, req->exec_name);
+        req->rc = -1; return;
+    }
     out->delta = delta;
 
     uint64_t ths[8], tros[8]; static uint8_t tw[8][WIN]; int nth = 0; const uint32_t LO = O->i_th_excinfo - 0x20;
@@ -1045,14 +1048,14 @@ static void os_kernel_hook(void) {
     }
     if (nth < 1) { L(@"[INJ] oneshot: no threads for %s", req->exec_name); req->rc = -1; return; }
 
-    uint64_t jq[3] = {0}; if (kr(ths[0] + O->i_th_jop - 8, jq, 0x18)) { req->rc = -1; return; }
+    uint64_t jq[3] = {0}; if (kr(ths[0] + O->i_th_jop - 8, jq, 0x18)) { L(@"[INJ] oneshot: failed reading jop_pid for %s", req->exec_name); req->rc = -1; return; }
     uint64_t tjop = jq[1];
     if (g_os_signer_for != tjop) {
         if (!g_os_sg_th) {
             pthread_t st; pthread_create(&st, NULL, (void *(*)(void *))rc_signer_entry, (void *)g_os_sg); usleep(100000);
             g_os_sg_th = own_thread(st, NULL);
         }
-        if (!g_os_sg_th || kw("oneshot signer jop", g_os_sg_th + O->i_th_jop, tjop)) { req->rc = -1; return; }
+        if (!g_os_sg_th || kw("oneshot signer jop", g_os_sg_th + O->i_th_jop, tjop)) { L(@"[INJ] oneshot: failed configuring signer thread"); req->rc = -1; return; }
         usleep(20000);
         uint64_t chk = os_sign(1, 0x180001000ull, 0x1234);
         if (!chk || chk == 0x180001000ull) { L(@"[INJ] oneshot signer switch failed"); req->rc = -1; return; }
@@ -1090,6 +1093,7 @@ static void os_kernel_hook(void) {
     }
     out->excport = g_os_E1;
     if (swap_ports(X_tro, EXC_MASK_BAD_ACCESS | EXC_MASK_GUARD, g_os_E1, EXCEPTION_STATE | MACH_EXCEPTION_CODES)) {
+        L(@"[INJ] oneshot: swap_ports failed for %s", req->exec_name);
         g_os_E1 = MACH_PORT_NULL; req->rc = -1; return;
     }
 
@@ -1120,10 +1124,10 @@ static void os_kernel_hook(void) {
     int rc = -1;
     do {
         uint64_t z8[8] = {0};
-        if (os_slow_call(os_there_delta(delta, pump_own("getpid")), z8, &out->pid)) break;
-        if (os_slow_call(os_there_delta(delta, pump_own("mach_thread_self")), z8, &out->borrowed_thread_port)) break;
+        if (os_slow_call(os_there_delta(delta, pump_own("getpid")), z8, &out->pid)) { L(@"[INJ] oneshot: slow getpid failed"); break; }
+        if (os_slow_call(os_there_delta(delta, pump_own("mach_thread_self")), z8, &out->borrowed_thread_port)) { L(@"[INJ] oneshot: slow mach_thread_self failed"); break; }
         uint64_t ma[8] = { 0, 0x4000, 3, 0x1002, ~0ull, 0 }, A = 0;
-        if (os_slow_call(os_there_delta(delta, pump_own("mmap")), ma, &A) || !A || A == ~0ull) break;
+        if (os_slow_call(os_there_delta(delta, pump_own("mmap")), ma, &A) || !A || A == ~0ull) { L(@"[INJ] oneshot: slow mmap failed"); break; }
 
         char pth[256] = {0};
         int path_ok = 0;
@@ -1169,12 +1173,12 @@ static void os_kernel_hook(void) {
                 }
             }
         }
-        if (!path_ok) break;
-        if (pump_local_create(&out->pump, pth, req->pump_name ?: "oneshot")) { unlink(pth); break; }
+        if (!path_ok) { L(@"[INJ] oneshot: no shared file path accessible to both apps for %s (pid=%llu)", req->exec_name, out->pid); break; }
+        if (pump_local_create(&out->pump, pth, req->pump_name ?: "oneshot")) { L(@"[INJ] oneshot: pump_local_create failed (%s)", pth); unlink(pth); break; }
         strlcpy(out->shared_path, pth, sizeof out->shared_path);
         out->pump.has_custom = 1; out->pump.delta = delta; out->pump.sign = inject_oneshot_sign;
         g_slowerr = 0;
-        if (pump_build(&out->pump, os_slow_caller, &delta, A, os_there_delta(delta, pump_own("_dispatch_main_q"))) || g_slowerr) break;
+        if (pump_build(&out->pump, os_slow_caller, &delta, A, os_there_delta(delta, pump_own("_dispatch_main_q"))) || g_slowerr) { L(@"[INJ] oneshot: pump_build failed (slowerr=%d)", g_slowerr); break; }
         rc = 0;
     } while (0);
 
@@ -1192,7 +1196,11 @@ int inject_oneshot_open(const char *exec_name, const char *bundle_id, const char
     g_os_req = &req;
     kernel_run(os_kernel_hook);
     g_os_req = NULL;
-    if (req.rc) inject_oneshot_close(out);
+    if (req.rc) {
+        int nf = out->not_found;
+        inject_oneshot_close(out);
+        out->not_found = nf;
+    }
     pthread_mutex_unlock(&g_os_lock);
     return req.rc;
 }

@@ -329,9 +329,18 @@ static void run_guarded(ScriptTweak *tw, NSString *what, void (^block)(void)) {
 @end
 static uint64_t constant_function(int one) {
     Class c = one ? object_getClass(NSData.class) : NSObject.class; SEL s = one ? @selector(supportsSecureCoding) : @selector(isProxy);
-    const uint32_t *f = (const uint32_t *)((uint64_t)class_getMethodImplementation(c, s) & 0x7fffffffffull);
-    if (*f == 0xd503245f) f++;                                   // bti c
-    return f[0] == (one ? 0x52800020u : 0x52800000u) && f[1] == 0xd65f03c0u ? g_pump_sign(inj_there((uint64_t)f)) : 0;       // mov w0, #n ; ret
+    const uint32_t *entry = (const uint32_t *)((uint64_t)class_getMethodImplementation(c, s) & 0x7fffffffffull), *f = entry;
+    if (!f) return 0;
+    if (*f == 0xd503245f) f++;                                   // bti c (validate instructions, keep entry on landing pad)
+    if (f[0] != (one ? 0x52800020u : 0x52800000u) || f[1] != 0xd65f03c0u) return 0;
+    if (!g_inj_local) {
+        uint64_t rcls = rl_class(one ? "NSData" : "NSObject");
+        if (rcls && one) rcls = rl_c("object_getClass", 1, rcls);
+        uint64_t rm = rcls ? rl_c("class_getInstanceMethod", 2, rcls, rl_sel(sel_getName(s))) : 0;
+        uint64_t rimp = rm ? rl_c("method_getImplementation", 1, rm) : 0;
+        if (rimp) return rimp;
+    }
+    return g_pump_sign(inj_there((uint64_t)entry));              // mov w0, #n ; ret
 }
 static void fixed_apply(ScriptTweak *tw, ScriptFixed *f) {
     BOOL on = tw.active && f->wanted; if (on == f->on || !g_rl_ready) return; if (f->filter) { rl_filter_set(f->token, on); f->on = on; return; }

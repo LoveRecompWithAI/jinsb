@@ -3,12 +3,18 @@ function has(obj, sel) {
   try { return !!(obj && obj.respondsToSelector_(sel)); } catch (e) { return false; }
 }
 
-const restoredWeak = [];
+const guardedTargets = [];
+const guardedSels = [];
 function guardGone(obj, sel, arg) {
   if (!obj) return;
-  const tag = String(obj) + "|" + sel;
-  if (restoredWeak.indexOf(tag) >= 0) return;
-  restoredWeak.push(tag);
+  let idx = guardedTargets.indexOf(obj);
+  if (idx < 0) {
+    idx = guardedTargets.length;
+    guardedTargets.push(obj);
+    guardedSels.push([]);
+  }
+  if (guardedSels[idx].indexOf(sel) >= 0) return;
+  guardedSels[idx].push(sel);
   whenGone(obj, sel, arg);
 }
 
@@ -37,6 +43,7 @@ function applyTarget(target, on) {
 }
 
 function apply(on) {
+  log("apply", on);
   const icCls = cls("SBIconController");
   if (!icCls || !has(icCls, "sharedInstance")) return;
   const ctrl = icCls.sharedInstance();

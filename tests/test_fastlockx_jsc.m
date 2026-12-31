@@ -174,28 +174,39 @@ int main(void) {
             @"source/tweaks/NoTodayView/tweak.js",
             @"source/tweaks/FastLockX/tweak.js",
         ];
-        for (NSString *path in paths) {
-            JSContext *sc = [JSContext new];
-            __block int swCalled = 0;
-            sc.exceptionHandler = ^(JSContext *c, JSValue *e) {
-                fprintf(stderr, "Tweak JS Exception (%s): %s\n", path.UTF8String, e.toString.UTF8String);
-                assert(0);
-            };
-            sc[@"always"] = ^(NSString *c, NSString *s, int v) { return YES; };
-            sc[@"views"] = ^(NSString *c) { return @[]; };
-            sc[@"cls"] = ^(NSString *c) { return [NSNull null]; };
-            sc[@"pref"] = ^(NSString *k) { return @YES; };
-            sc[@"onPrefs"] = ^(JSValue *fn) {};
-            sc[@"whenGone"] = ^(id o, NSString *s, int a) {};
-            sc[@"every"] = ^(double s, JSValue *fn) {};
-            sc[@"__flxApply"] = ^(BOOL a, BOOL p, double r) { return YES; };
-            sc[@"onSwitch"] = ^(JSValue *fn) { swCalled++; [fn callWithArguments:@[@YES]]; [fn callWithArguments:@[@NO]]; };
-            NSString *script = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-            assert(script.length > 0);
-            [sc evaluateScript:script];
-            assert(swCalled == 1);
+        for (NSString *sysVer in @[@"17.6", @"27.0"]) {
+            for (NSString *path in paths) {
+                JSContext *sc = [JSContext new];
+                __block int swCalled = 0;
+                __block int libControllersHooked = 0;
+                sc.exceptionHandler = ^(JSContext *c, JSValue *e) {
+                    fprintf(stderr, "Tweak JS Exception (%s, iOS %s): %s\n", path.UTF8String, sysVer.UTF8String, e.toString.UTF8String);
+                    assert(0);
+                };
+                sc[@"device"] = @{ @"system": sysVer, @"model": @"iPhone17,1" };
+                sc[@"log"] = ^(JSValue *a, JSValue *b) {};
+                sc[@"always"] = ^(NSString *c, NSString *s, int v) {
+                    if ([s isEqualToString:@"libraryViewControllersForIconManager:"]) libControllersHooked++;
+                    return YES;
+                };
+                sc[@"views"] = ^(NSString *c) { return @[]; };
+                sc[@"cls"] = ^(NSString *c) { return [NSNull null]; };
+                sc[@"pref"] = ^(NSString *k) { return @YES; };
+                sc[@"onPrefs"] = ^(JSValue *fn) {};
+                sc[@"whenGone"] = ^(id o, NSString *s, int a) {};
+                sc[@"every"] = ^(double s, JSValue *fn) {};
+                sc[@"__flxApply"] = ^(BOOL a, BOOL p, double r) { return YES; };
+                sc[@"onSwitch"] = ^(JSValue *fn) { swCalled++; [fn callWithArguments:@[@YES]]; [fn callWithArguments:@[@NO]]; };
+                NSString *script = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+                assert(script.length > 0);
+                [sc evaluateScript:script];
+                assert(swCalled == 1);
+                if ([path hasSuffix:@"NoAppLibrary/tweak.js"]) {
+                    assert(libControllersHooked == ([sysVer isEqualToString:@"17.6"] ? 1 : 0));
+                }
+            }
         }
-        printf("Source tweak JS runtime tests PASSED (3 tweaks)\n");
+        printf("Source tweak JS runtime tests PASSED (3 tweaks x iOS 17/27)\n");
     }
     return 0;
 }
