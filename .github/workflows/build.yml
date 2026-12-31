@@ -1,0 +1,58 @@
+name: Build jinsb IPA (arm64e)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select Xcode 26
+        run: |
+          XCODE_APP="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$XCODE_APP" ]; then
+            XCODE_APP="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -n "$XCODE_APP" ]; then
+            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Run unit tests and localization checks
+        run: |
+          python3 tools/make_source.py source --inline jinsb/default_source.json
+          python3 tests/test_tweaks.py -v
+          plutil -lint jinsb/zh-Hans.lproj/Localizable.strings
+          clang -fobjc-arc -Wall -Werror -framework Foundation -framework JavaScriptCore \
+            tests/test_fastlockx_jsc.m -o /tmp/test_fastlockx_jsc
+          /tmp/test_fastlockx_jsc
+
+      - name: Build jinsb (arm64e)
+        run: |
+          xcodebuild -project jinsb.xcodeproj -scheme jinsb -configuration Release -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            ARCHS=arm64e ONLY_ACTIVE_ARCH=NO \
+            DEVELOPMENT_TEAM="" PRODUCT_BUNDLE_IDENTIFIER="com.34306.jinsb" \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package universal arm64e IPA
+        run: |
+          chmod +x tools/package_ipa.sh
+          APP_PATH="$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name 'jinsb.app' -type d | head -n 1)"
+          tools/package_ipa.sh "$APP_PATH" build
+          ls -la build/
+
+      - name: Upload jinsb arm64e IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: jinsb-arm64e-ipa
+          path: build/jinsb-*.ipa

@@ -401,6 +401,12 @@ static ScriptTweak *make_tweak(NSString *identifier) {
         return [JSValue valueWithObject:^{ dispatch_source_cancel(timer); } inContext:cc]; };
     struct utsname u; uname(&u); CGRect b = UIScreen.mainScreen.bounds;
     c[@"device"] = @{ @"model": @(u.machine), @"system": UIDevice.currentDevice.systemVersion ?: @"", @"width": @(b.size.width), @"height": @(b.size.height), @"scale": @(UIScreen.mainScreen.scale), @"duo": rl_device_is_duo() ? @YES : @NO };
+#ifndef RL_APP_ENGINE
+    c[@"__flxApply"] = ^BOOL(BOOL active, BOOL pulse, double retrySeconds) {
+        extern BOOL fastlockx_apply(BOOL active, BOOL pulse, double retrySeconds);
+        return fastlockx_apply(active, pulse, retrySeconds);
+    };
+#endif
     [c evaluateScript:kPrelude];
     return tw;
 }

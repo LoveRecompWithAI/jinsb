@@ -1,0 +1,10 @@
+{
+  "id": "com.34306.noapplibrary",
+  "name": "Disable App Library",
+  "version": "1.0",
+  "author": "LoveRecompWithAI",
+  "section": "Home Screen",
+  "preinstall": true,
+  "defaultOn": false,
+  "description": "Hides the App Library page after the last Home Screen page and blocks scrolling to it. Switch on or off live without a respring."
+}

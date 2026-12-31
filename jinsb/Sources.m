@@ -133,12 +133,14 @@ static void ready_made(void) {
     static dispatch_once_t once; dispatch_once(&once, ^{
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults; NSMutableArray *given = [([d arrayForKey:@"readyMade"] ?: @[]) mutableCopy]; NSDictionary *own = sources_all().firstObject;
         for (NSDictionary *p in own[@"packages"]) {
-            NSString *identifier = text(p[@"id"]); if (!text(p[@"app"]) || !text(p[@"script"]).length || !rl_device_fits(text(p[@"only"]))) continue;
+            NSString *identifier = text(p[@"id"]);
+            BOOL preinstall = text(p[@"app"]).length > 0 || [p[@"preinstall"] isEqual:@YES];
+            if (!preinstall || !text(p[@"script"]).length || !rl_device_fits(text(p[@"only"]))) continue;
             NSDictionary *have = sources_installed_package(identifier); BOOL first = ![given containsObject:identifier];
             if (have ? sources_compare_versions(p[@"version"], text(have[@"version"])) != NSOrderedDescending : !first) { if (first) [given addObject:identifier]; continue; }
             NSMutableDictionary *m = [p mutableCopy]; m[@"installed"] = @(NSDate.date.timeIntervalSince1970);
             NSData *json = [NSJSONSerialization dataWithJSONObject:m options:0 error:nil]; if (![json writeToFile:installed_path(identifier) atomically:YES]) continue;
-            if (!have) rl_tweak_set(identifier, YES); if (first) [given addObject:identifier];
+            if (!have) rl_tweak_set(identifier, p[@"defaultOn"] ? [p[@"defaultOn"] boolValue] : YES); if (first) [given addObject:identifier];
             rl_log(@"[SOURCES] %@ %@ comes with jinsb", identifier, p[@"version"]);
         }
         [d setObject:given forKey:@"readyMade"];

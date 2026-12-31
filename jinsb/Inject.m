@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <unistd.h>
 #include <objc/runtime.h>
 #include "Kernel.h"
 #include "Pump.h"
@@ -149,13 +150,14 @@ static uint64_t sign_local(int op, uint64_t v, uint64_t m) {
     if (op == 1) __asm__ volatile(".long 0xDAC10230" : "+r"(x16) : "r"(x17)); else if (op == 2) __asm__ volatile(".long 0xDAC10630" : "+r"(x16) : "r"(x17)); else __asm__ volatile(".long 0xDAC10A30" : "+r"(x16) : "r"(x17));
     return x16;
 }
-static uint64_t sign_once(int op, uint64_t val, uint64_t mod) {
-    __atomic_store_n(&g_sg[1], val, __ATOMIC_RELAXED); __atomic_store_n(&g_sg[2], mod, __ATOMIC_RELAXED); __atomic_store_n(&g_sg[0], (uint64_t)op, __ATOMIC_SEQ_CST);
-    for (int i = 0; __atomic_load_n(&g_sg[0], __ATOMIC_SEQ_CST) && i < 2000000; i++) {
-        if (i >= 300 && !(i % 100)) __ulock_wake(1, (void *)g_sg, 0);         // no answer from a spinning signer: it sleeps
+static uint64_t sign_slot_once(volatile uint64_t *sg, int op, uint64_t val, uint64_t mod) {
+    __atomic_store_n(&sg[1], val, __ATOMIC_RELAXED); __atomic_store_n(&sg[2], mod, __ATOMIC_RELAXED); __atomic_store_n(&sg[0], (uint64_t)op, __ATOMIC_SEQ_CST);
+    for (int i = 0; __atomic_load_n(&sg[0], __ATOMIC_SEQ_CST) && i < 2000000; i++) {
+        if (i >= 300 && !(i % 100)) __ulock_wake(1, (void *)sg, 0);         // no answer from a spinning signer: it sleeps
         if (i > 2000) usleep(20); }
-    return __atomic_load_n(&g_sg[0], __ATOMIC_SEQ_CST) ? 0 : __atomic_load_n(&g_sg[3], __ATOMIC_SEQ_CST);
+    return __atomic_load_n(&sg[0], __ATOMIC_SEQ_CST) ? 0 : __atomic_load_n(&sg[3], __ATOMIC_SEQ_CST);
 }
+static uint64_t sign_once(int op, uint64_t val, uint64_t mod) { return sign_slot_once(g_sg, op, val, mod); }
 // Every signature is made twice and must come out the same (a wrong one would crash SpringBoard).
 // Target mode (launch argument target=<process name>): the target is an ordinary app instead of SpringBoard.
 // g_nopac (argument nopac): the target is an arm64 (not arm64e) process - its pointers carry no signatures, thread
@@ -198,19 +200,21 @@ static int exc_recv(mach_port_t port, void *buf, uint32_t size, int timeout_ms) 
 static mach_port_t g_E1; static uint64_t g_X; static exc_state_msg g_cur; static rstate g_orig; static uint64_t g_csp; static int g_slow;
 static uint64_t pcmod(uint32_t flags, uint64_t disc) { uint64_t div = flags & 0xff000000u; return div ? (disc << 48) | div : disc; }
 // policy 15: clear TH_IN_MACH_EXCEPTION (options bit 15). The thread sleeps in the exception at that time.
-static int unflag(void) {
-    uint64_t a = g_X + O->i_th_options, q = 0;
+static int unflag_th(uint64_t th, int allow_unmarked) {
+    uint64_t a = th + O->i_th_options, q = 0;
     if (kr(a, &q, 8)) return -1;
-    if (!(q & 0x8000)) { if (g_target) return 0;       // an ordinary app: the mark may not be there at all
+    if (!(q & 0x8000)) { if (allow_unmarked) return 0;       // an ordinary app: the mark may not be there at all
         L(@"[INJ] thread is not inside an exception (options 0x%llx)", q); return -1; }
     return kw("exception mark", a, q & ~0x8000ull);
 }
-static int slow_reply(const rstate *st) {
-    if (!g_inj_armed && unflag()) return -1;       // target mode: an ordinary app's thread state may be set from a reply as it is
+static int unflag(void) { return unflag_th(g_X, g_target != nil); }
+static int slow_reply_to(uint64_t th, const exc_state_msg *cur, const rstate *st, int allow_unmarked, int skip_unflag) {
+    if (!skip_unflag && unflag_th(th, allow_unmarked)) return -1;
     exc_state_reply r; memset(&r, 0, sizeof r); r.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0); r.h.msgh_size = sizeof r;
-    r.h.msgh_remote_port = g_cur.h.msgh_remote_port; r.h.msgh_id = g_cur.h.msgh_id + 100; r.ndr = g_cur.ndr; r.flavor = 6; r.cnt = 68; r.st = *st;
+    r.h.msgh_remote_port = cur->h.msgh_remote_port; r.h.msgh_id = cur->h.msgh_id + 100; r.ndr = cur->ndr; r.flavor = 6; r.cnt = 68; r.st = *st;
     return mach_msg(&r.h, MACH_SEND_MSG, sizeof r, 0, MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL) == KERN_SUCCESS ? 0 : -1;
 }
+static int slow_reply(const rstate *st) { return slow_reply_to(g_X, &g_cur, st, g_target != nil, g_inj_armed); }
 // Return address of slow calls. It must be a MISALIGNED pc: that raises a pc-alignment exception (EXC_BAD_ACCESS,
 // code EXC_ARM_DA_ALIGN) which goes to the exception port. An aligned unmapped address is an execute fault on an
 // unsigned page instead: code signing kills the process (this killed SpringBoard twice).
@@ -480,6 +484,19 @@ static int inj_discover(void) {
 // The target's proc: processes started after this app stand before it in the kernel's process list. The walk goes
 // from this app's proc towards the list head and ends at the first address outside the heap (the head itself).
 // The app waits here until the target is started (from the Mac or by hand); a background task keeps it running.
+static int proc_find_by_name(const char *exec_name, uint64_t *task) {
+    if (!exec_name || !*exec_name) return -1;
+    uint64_t own = fc_proc(), found = 0; const uint64_t M = 0x00fffff000000000ull; char nm[0x18];
+    for (int dir = 1; dir >= 0 && !found; dir--) { uint64_t cur = own, q[3];
+        for (int hop = 0; hop < 900 && !found; hop++) {
+            if (kr(cur, q, 0x18)) return -1; uint64_t nx = q[dir];
+            if (!nx || ((nx ^ own) & M) || (nx & 7)) break;
+            memset(nm, 0, sizeof nm); if (kr(nx + O->i_proc_name, nm, 0x18)) return -1; nm[15] = 0;
+            if (!strncmp(nm, exec_name, 15)) found = nx; cur = nx; } }
+    if (!found) return -1;
+    L(@"[INJ] target proc 0x%llx (\"%s\")", found, exec_name);
+    *task = fc_strip(found) + O->o_task_proc; return 0;
+}
 static int target_find(uint64_t *task) {
     if (!g_tdir) {
     NSError *le = nil; NSArray *ls = [NSFileManager.defaultManager contentsOfDirectoryAtPath:@"/private/var/mobile/Containers/Data/Application" error:&le]; int nmd = 0; NSMutableArray *ids = [NSMutableArray array];
@@ -500,18 +517,9 @@ static int target_find(uint64_t *task) {
     if (0) L(@"[INJ] containers: %d entries (error %@), %d metadata files readable; identifiers: %@", (int)ls.count, le.localizedDescription, nmd, [ids componentsJoinedByString:@" "]);
     }
     CHECK(g_tdir, "data container of %s not found", g_tbid.UTF8String ?: "(no tbid= argument)");
-    uint64_t own = fc_proc(), found = 0; const uint64_t M = 0x00fffff000000000ull; char nm[0x18];
-    // the kernel's process list, both ways from this app's proc: newer processes (towards the head, which lies outside
-    // the heap) and older ones (the list ends with the kernel's own proc)
-    for (int dir = 1; dir >= 0 && !found; dir--) { uint64_t cur = own, q[3];
-        for (int hop = 0; hop < 900 && !found; hop++) {
-            if (kr(cur, q, 0x18)) return -1; uint64_t nx = q[dir];
-            if (!nx || ((nx ^ own) & M) || (nx & 7)) break;
-            memset(nm, 0, sizeof nm); if (kr(nx + O->i_proc_name, nm, 0x18)) return -1; nm[15] = 0;
-            if (!strncmp(nm, g_target.UTF8String, 15)) found = nx; cur = nx; } }
-    CHECK(found, "the process \"%s\" is not running - start the app first, then this one", g_target.UTF8String);
-    L(@"[INJ] target proc 0x%llx (\"%@\")", found, g_target);
-    *task = fc_strip(found) + O->o_task_proc; return 0;
+    int r = proc_find_by_name(g_target.UTF8String, task);
+    CHECK(!r, "the process \"%s\" is not running - start the app first, then this one", g_target.UTF8String);
+    return 0;
 }
 // UIAlertController inside the target, made and presented by calls on its main queue.
 static uint64_t tm(uint64_t obj, const char *sel, int n, ...) {
@@ -550,6 +558,11 @@ static int slice_ok(void) {
     for (const char *const *p = (const char *const []){ "/System/Library/CoreServices/SpringBoard.app/SpringBoard", "/System/Library/PreferenceBundles/AccessibilitySettings.bundle/AccessibilitySettings", "/usr/libexec/sharingd", "/usr/lib/dyld", NULL }; *p && !sys; p++) sys = file_subtype(*p);
     L(@"[INJ] this app runs as arm64e subtype %u, the system as %u", mine, sys); return !sys || sys == mine;
 }
+static void inj_grow_port_table(void) {
+    enum { NP = 2048 }; static mach_port_t ps[NP];
+    for (int i = 0; i < NP; i++) if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &ps[i])) ps[i] = 0;
+    for (int i = 0; i < NP; i++) if (ps[i]) mach_port_mod_refs(mach_task_self(), ps[i], MACH_PORT_RIGHT_RECEIVE, -1);
+}
 static int bootstrap_main(void) {
     g_t0 = CFAbsoluteTimeGetCurrent(); g_writes = 0; g_kerr = 0;
 #if !__has_feature(ptrauth_calls)
@@ -558,8 +571,7 @@ static int bootstrap_main(void) {
     CHECK(slice_ok(), "this copy of jinsb lacks the arm64e.x1 part this iPhone needs: your signing tool removed it, use another one");
     uint8_t w[WIN]; uint64_t q[3];
     // This task's port table moves when it grows (port_of): make it grow now, to a size the session will not exceed.
-    { enum { NP = 2048 }; static mach_port_t ps[NP]; for (int i = 0; i < NP; i++) if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &ps[i])) ps[i] = 0;
-      for (int i = 0; i < NP; i++) if (ps[i]) mach_port_mod_refs(mach_task_self(), ps[i], MACH_PORT_RIGHT_RECEIVE, -1); }
+    inj_grow_port_table();
     g_task = fc_task(); CHECK(g_task && fc_proc() && g_task > fc_proc() && g_task - fc_proc() < 0x2000, "own task 0x%llx / proc 0x%llx", g_task, fc_proc());
     g_off.o_task_proc = (uint32_t)(g_task - fc_proc());      // proc and task are one allocation
     if (inj_discover()) return -1;
@@ -875,3 +887,333 @@ int inject_target_phase2(void) {
     for (int i = 0; i < 1200; i++) { static exc_state_msg t; if (!exc_recv(g_E1, &t, sizeof t, 3000)) { reply_unchanged(&t); L(@"[INJ] another armed thread came and was sent on unchanged (%d so far)", g_others); } }
     return 1;
 }
+
+#ifndef RL_APP_ENGINE
+// ---------------- one-shot target attachment (e.g. CarPlay without Siri) ----------------
+static volatile uint64_t g_os_sg[8];
+static pthread_mutex_t g_os_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_os_sglock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_os_signer_for, g_os_sg_th;
+
+static uint64_t os_sign(int op, uint64_t val, uint64_t mod) {
+    pthread_mutex_lock(&g_os_sglock);
+    uint64_t a = sign_slot_once(g_os_sg, op, val, mod);
+    uint64_t b = sign_slot_once(g_os_sg, op, val, mod);
+    if (a != b) {
+        uint64_t c = sign_slot_once(g_os_sg, op, val, mod);
+        uint64_t d = sign_slot_once(g_os_sg, op, val, mod);
+        a = (c == d) ? c : 0;
+    }
+    pthread_mutex_unlock(&g_os_sglock);
+    return a;
+}
+uint64_t inject_oneshot_sign(uint64_t addr) { return os_sign(1, addr & USTRIP, 0); }
+uint64_t inject_oneshot_there(const inj_oneshot_t *ctx, uint64_t own) {
+    size_t n = 0; uint64_t lo = (uint64_t)_dyld_get_shared_cache_range(&n), a = own & USTRIP;
+    int64_t d = ctx ? ctx->delta : 0;
+    return lo && a >= lo && a < lo + n ? own + (uint64_t)d : own;
+}
+uint64_t inject_oneshot_fn(const inj_oneshot_t *ctx, const char *name) {
+    uint64_t a = inject_oneshot_there(ctx, pump_own(name));
+    return a ? inject_oneshot_sign(a) : 0;
+}
+
+typedef struct {
+    const char *exec_name;
+    const char *bundle_id;
+    const char *pump_name;
+    inj_oneshot_t *out;
+    int rc;
+} os_req_t;
+static os_req_t *g_os_req;
+
+static uint64_t os_there_delta(int64_t d, uint64_t own) {
+    size_t n = 0; uint64_t lo = (uint64_t)_dyld_get_shared_cache_range(&n), a = own & USTRIP;
+    return lo && a >= lo && a < lo + n ? own + (uint64_t)d : own;
+}
+
+static mach_port_t g_os_E1;
+static uint64_t g_os_X, g_os_csp;
+static exc_state_msg g_os_cur;
+static rstate g_os_orig;
+
+static int os_slow_call(uint64_t fn, const uint64_t a[8], uint64_t *ret) {
+    rstate st = g_os_cur.st; uint32_t fl = st.flags; memcpy(st.x, a, 64);
+    st.pc = os_sign(1, fn & USTRIP, pcmod(fl, 0x7481));
+    st.lr = os_sign(1, FA_SLOW, pcmod(fl, 0x77D3));
+    st.sp = os_sign(3, g_os_csp, 0xCBED);
+    st.flags = fl & 0xff000000u;
+    if (!st.pc || !st.lr || !st.sp || slow_reply_to(g_os_X, &g_os_cur, &st, 1, 0)) return -1;
+    if (exc_recv(g_os_E1, &g_os_cur, sizeof g_os_cur, 15000)) { L(@"[INJ] oneshot: slow call timed out"); return -1; }
+    if (g_os_cur.exc != EXC_BAD_ACCESS || (g_os_cur.st.pc & USTRIP) != FA_SLOW) {
+        L(@"[INJ] oneshot: unexpected exc %d pc 0x%llx", g_os_cur.exc, g_os_cur.st.pc & USTRIP);
+        return -1;
+    }
+    if (ret) *ret = g_os_cur.st.x[0];
+    return 0;
+}
+static uint64_t os_slow_caller(void *ctx, uint64_t fn, const uint64_t a[8], int retain) {
+    int64_t d = *(const int64_t *)ctx;
+    uint64_t r = 0; if (os_slow_call(fn, a, &r)) { g_slowerr++; return 0; }
+    if (retain && r) { uint64_t b[8] = { r }; if (os_slow_call(os_there_delta(d, pump_own("objc_retain")), b, NULL)) g_slowerr++; }
+    return r;
+}
+static int os_slow_restore(void) {
+    rstate st = g_os_orig; uint32_t fl = g_os_cur.st.flags, nfl = fl & 0xff000000u;
+    st.pc = os_sign(1, g_os_orig.pc & USTRIP, pcmod(fl, 0x7481));
+    if (g_os_orig.flags & 2) nfl |= 2; else st.lr = os_sign(1, g_os_orig.lr & USTRIP, pcmod(fl, 0x77D3));
+    st.flags = nfl;
+    return slow_reply_to(g_os_X, &g_os_cur, &st, 1, 0);
+}
+
+static void os_write_str(uint64_t remote_addr, const char *s, int64_t delta) {
+    uint64_t r = 0;
+    uint64_t wfn = os_there_delta(delta, pump_own("wmemset"));
+    for (size_t i = 0; i <= strlen(s); i += 4) {
+        uint32_t v = 0; size_t rem = strlen(s) + 1 - i;
+        memcpy(&v, s + i, rem < 4 ? rem : 4);
+        uint64_t ww[8] = { remote_addr + i, v, 1 };
+        os_slow_call(wfn, ww, &r);
+    }
+}
+
+static int os_try_open_path(const char *path, uint64_t remote_buf, int64_t delta) {
+    int lfd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0666);
+    if (lfd < 0) return -1;
+    fchmod(lfd, 0666); close(lfd);
+    os_write_str(remote_buf, path, delta);
+    uint64_t oa[8] = { remote_buf, (uint64_t)O_RDWR, 0 };
+    uint64_t rfd = ~0ull;
+    if (os_slow_call(os_there_delta(delta, pump_own("open")), oa, &rfd) || rfd > 100000) {
+        unlink(path); return -1;
+    }
+    uint64_t ca[8] = { rfd };
+    os_slow_call(os_there_delta(delta, pump_own("close")), ca, NULL);
+    return 0;
+}
+
+static void os_kernel_hook(void) {
+    os_req_t *req = g_os_req;
+    inj_oneshot_t *out = req->out;
+    g_t0 = CFAbsoluteTimeGetCurrent(); g_writes = 0; g_kerr = 0;
+#if !__has_feature(ptrauth_calls)
+    req->rc = -1; return;
+#endif
+    inj_grow_port_table();
+    g_task = fc_task();
+    if (!g_task || !fc_proc() || g_task <= fc_proc() || g_task - fc_proc() >= 0x2000) { req->rc = -1; return; }
+    g_off.o_task_proc = (uint32_t)(g_task - fc_proc());
+    if (!O->i_th_mutex && inj_discover()) { req->rc = -1; return; }
+    if (!g_first) {
+        uint64_t q0 = 0; kr(g_task + O->i_task_threads, &q0, 8); g_first = q0;
+    }
+    g_O = own_thread(pthread_self(), &g_Octid);
+    if (!g_O || !g_Octid) { req->rc = -1; return; }
+
+    uint64_t TT = 0;
+    if (proc_find_by_name(req->exec_name, &TT)) {
+        out->not_found = 1; req->rc = -1; return;
+    }
+
+    uint32_t fam = 0; size_t ml = sizeof fam; sysctlbyname("hw.cpufamily", &fam, &ml, NULL, 0);
+    int old = (fam == 0x462504d2 || fam == 0x1b588bb3);
+    size_t cl = 0; uint64_t own = (uint64_t)_dyld_get_shared_cache_range(&cl), at = old ? 0x408 : 0x428, r[2] = {0}, t[2] = {0};
+    uint64_t R = fc_strip(k64(g_task + at)), Q = 0; int64_t delta = 0;
+    if (kp_ok(R) && !kr(R + 0x38, r, 16) && r[0] + r[1] == own) {
+        Q = fc_strip(k64(TT + at));
+        if (kp_ok(Q) && ((Q ^ R) & 0x00ffffffffffffffull) && !kr(Q + 0x38, t, 16)) delta = (int64_t)(t[0] + t[1] - own);
+    }
+    if ((delta & 0x3fff) || delta >= 0x100000000ll || delta <= -0x100000000ll) { req->rc = -1; return; }
+    out->delta = delta;
+
+    uint64_t ths[8], tros[8]; static uint8_t tw[8][WIN]; int nth = 0; const uint32_t LO = O->i_th_excinfo - 0x20;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int hops = 0; nth = 0; uint64_t th = k64(TT + O->i_task_threads);
+        while (th && th != TT + O->i_task_threads && nth < 8) {
+            if (!kp_ok(th) || kr(th + LO, tw[nth], WIN)) { req->rc = -1; return; }
+            if (((th ^ (TT + O->i_task_threads)) & 0xffffffffffull) == 0 || ++hops > 64) break;
+            const uint8_t *m = tw[nth] + (O->i_th_mutex - LO);
+            if (((*(uint32_t *)(m - 8) >> 24) & 0xB7) != 0x07) { th = *(uint64_t *)(tw[nth] + (O->i_th_tro - 0x10 - LO)); continue; }
+            uint64_t tr[8] = {0}, trp = *(uint64_t *)(tw[nth] + (O->i_th_tro - LO)); int mine = 0;
+            if (!kp_ok(trp) || kr(trp, tr, 0x40)) { req->rc = -1; return; }
+            for (int j = 1; j < 8; j++) if (((tr[j] ^ TT) & 0xffffffffffull) == 0) mine = 1;
+            if (((tr[0] ^ th) & 0xffffffffffull) != 0 || !mine) break;
+            ths[nth] = th; tros[nth] = trp; th = *(uint64_t *)(tw[nth] + (O->i_th_tro - 0x10 - LO)); nth++;
+        }
+        if (nth >= 1) break;
+        sleep(1);
+    }
+    if (nth < 1) { L(@"[INJ] oneshot: no threads for %s", req->exec_name); req->rc = -1; return; }
+
+    uint64_t jq[3] = {0}; if (kr(ths[0] + O->i_th_jop - 8, jq, 0x18)) { req->rc = -1; return; }
+    uint64_t tjop = jq[1];
+    if (g_os_signer_for != tjop) {
+        if (!g_os_sg_th) {
+            pthread_t st; pthread_create(&st, NULL, (void *(*)(void *))rc_signer_entry, (void *)g_os_sg); usleep(100000);
+            g_os_sg_th = own_thread(st, NULL);
+        }
+        if (!g_os_sg_th || kw("oneshot signer jop", g_os_sg_th + O->i_th_jop, tjop)) { req->rc = -1; return; }
+        usleep(20000);
+        uint64_t chk = os_sign(1, 0x180001000ull, 0x1234);
+        if (!chk || chk == 0x180001000ull) { L(@"[INJ] oneshot signer switch failed"); req->rc = -1; return; }
+        g_os_signer_for = tjop;
+    }
+
+    if (!g_D) {
+        pthread_t dt; pthread_create(&dt, NULL, pause_main, NULL); g_dport = pthread_mach_thread_np(dt); usleep(150000);
+        g_D = own_thread(dt, NULL); if (!g_D) { req->rc = -1; return; }
+    }
+
+    const uint32_t apc = 0x60; static const uint8_t z[24];
+    int usable[8] = {0}; uint8_t snap[8][WIN], w[WIN]; uint64_t X = 0, X_tro = 0;
+    for (int i = 0; i < nth; i++) {
+        const uint8_t *m = tw[i] + (O->i_th_mutex - LO), *info = tw[i] + 0x20;
+        usable[i] = !memcmp(info, z, 24) && !(*(uint32_t *)(m - 4) & ~apc) && !*(uint32_t *)(m + 4) && !*(uint64_t *)(m + 8) && (*(uint32_t *)m >> 24) == 0x22 ? 1 : 0;
+    }
+    for (int i = 0; i < nth; i++) if (usable[i] && kr(ths[i] + 0x80, snap[i], WIN)) { req->rc = -1; return; }
+    for (int round = 0; round < 6 && !X; round++) {
+        usleep(250000);
+        for (int i = 0; i < nth && !X; i++) {
+            if (!usable[i] || kr(ths[i] + 0x80, w, WIN)) continue;
+            if (memcmp(w, snap[i], 0x80)) { X = ths[i]; X_tro = tros[i]; }
+            memcpy(snap[i], w, WIN);
+        }
+    }
+    if (!X && usable[0]) { X = ths[0]; X_tro = tros[0]; }
+    if (!X) for (int i = 1; i < nth && !X; i++) if (usable[i]) { X = ths[i]; X_tro = tros[i]; }
+    if (!X) { L(@"[INJ] oneshot: no usable thread in %s", req->exec_name); req->rc = -1; return; }
+
+    g_os_E1 = MACH_PORT_NULL;
+    if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &g_os_E1) ||
+        mach_port_insert_right(mach_task_self(), g_os_E1, g_os_E1, MACH_MSG_TYPE_MAKE_SEND)) {
+        req->rc = -1; return;
+    }
+    out->excport = g_os_E1;
+    if (swap_ports(X_tro, EXC_MASK_BAD_ACCESS | EXC_MASK_GUARD, g_os_E1, EXCEPTION_STATE | MACH_EXCEPTION_CODES)) {
+        g_os_E1 = MACH_PORT_NULL; req->rc = -1; return;
+    }
+
+    {
+        uint64_t M = X + O->i_th_mutex, E = X + O->i_th_excinfo, lo = E - 0x20;
+        if (kr(lo, w, WIN)) { g_os_E1 = MACH_PORT_NULL; req->rc = -1; return; }
+        const uint8_t *m = w + (M - lo);
+        if (memcmp(w + 0x20, z, 24) || (*(uint32_t *)(m - 4) & ~apc) || *(uint32_t *)(m + 4)) {
+            L(@"[INJ] oneshot: target thread state changed"); g_os_E1 = MACH_PORT_NULL; req->rc = -1; return;
+        }
+        if (kw("os exc info", E, 23) || kw("os exc code", E + 8, 0xE000000000dbba00ull)) { req->rc = -1; return; }
+        uint64_t a8[2]; if (kr(M - 8, a8, 16)) { req->rc = -1; return; }
+        if (((a8[0] >> 32) & ~(uint64_t)apc) || (a8[1] >> 32)) { req->rc = -1; return; }
+        if (fc_kwrite64("os AST", M - 8, a8[0] | (0x1000ull << 32), 1)) { req->rc = -1; return; }
+    }
+
+    int got = 0;
+    for (int i = 0; i < 15 && !got; i++) got = !exc_recv(g_os_E1, &g_os_cur, sizeof g_os_cur, 1000);
+    if (!got || g_os_cur.exc != EXC_GUARD || ((uint64_t)g_os_cur.code[0] >> 61) != 7) {
+        L(@"[INJ] oneshot: did not catch exception from %s (got=%d exc=%d)", req->exec_name, got, g_os_cur.exc);
+        req->rc = -1; return;
+    }
+
+    g_os_X = X;
+    g_os_orig = g_os_cur.st;
+    g_os_csp = ((g_os_orig.sp & USTRIP) - 0x1000) & ~0xfull;
+
+    int rc = -1;
+    do {
+        uint64_t z8[8] = {0};
+        if (os_slow_call(os_there_delta(delta, pump_own("getpid")), z8, &out->pid)) break;
+        if (os_slow_call(os_there_delta(delta, pump_own("mach_thread_self")), z8, &out->borrowed_thread_port)) break;
+        uint64_t ma[8] = { 0, 0x4000, 3, 0x1002, ~0ull, 0 }, A = 0;
+        if (os_slow_call(os_there_delta(delta, pump_own("mmap")), ma, &A) || !A || A == ~0ull) break;
+
+        char pth[256] = {0};
+        int path_ok = 0;
+        if (req->bundle_id && *req->bundle_id) {
+            id px = [NSClassFromString(@"LSApplicationProxy") performSelector:NSSelectorFromString(@"applicationProxyForIdentifier:") withObject:@(req->bundle_id)];
+            NSURL *u = [px respondsToSelector:NSSelectorFromString(@"dataContainerURL")] ? [px performSelector:NSSelectorFromString(@"dataContainerURL")] : nil;
+            if (u.path.length) {
+                NSString *c = [u.path hasPrefix:@"/private"] ? u.path : [@"/private" stringByAppendingString:u.path];
+                NSString *td = [c stringByAppendingPathComponent:@"tmp"];
+                [NSFileManager.defaultManager createDirectoryAtPath:td withIntermediateDirectories:YES attributes:nil error:nil];
+                snprintf(pth, sizeof pth, "%s/rl_os_%llu", td.fileSystemRepresentation, out->pid);
+                if (!os_try_open_path(pth, A, delta)) path_ok = 1;
+            }
+        }
+        if (!path_ok) {
+            snprintf(pth, sizeof pth, "/private/var/tmp/rl_os_%llu", out->pid);
+            if (!os_try_open_path(pth, A, delta)) path_ok = 1;
+        }
+        if (!path_ok) {
+            uint64_t ca[8] = { 65537ull /* _CS_DARWIN_USER_TEMP_DIR */, A, 192ull }, n = 0;
+            if (!os_slow_call(os_there_delta(delta, pump_own("confstr")), ca, &n) && n > 1 && n < 192) {
+                uint64_t msgSend = os_there_delta(delta, pump_own("objc_msgSend"));
+                uint64_t nsStrCls = os_there_delta(delta, (uint64_t)(__bridge void *)objc_getClass("NSString"));
+                uint64_t sa[8] = { nsStrCls, os_there_delta(delta, (uint64_t)(void *)sel_registerName("stringWithUTF8String:")), A };
+                uint64_t nss = 0;
+                if (!os_slow_call(msgSend, sa, &nss) && nss) {
+                    char td[200] = {0}; uint64_t len = 0;
+                    uint64_t la[8] = { nss, os_there_delta(delta, (uint64_t)(void *)sel_registerName("length")) };
+                    os_slow_call(msgSend, la, &len);
+                    for (uint64_t i = 0; i < len && i + 1 < sizeof td; i++) {
+                        uint64_t c = 0, xa[8] = { nss, os_there_delta(delta, (uint64_t)(void *)sel_registerName("characterAtIndex:")), i };
+                        if (!os_slow_call(msgSend, xa, &c) && c > 0 && c < 128) td[i] = (char)c;
+                    }
+                    if (td[0] == '/') {
+                        size_t tl = strlen(td);
+                        if (tl && td[tl - 1] == '/') td[tl - 1] = 0;
+                        snprintf(pth, sizeof pth, "%s/rl_os_%llu", td, out->pid);
+                        if (!os_try_open_path(pth, A, delta)) path_ok = 1;
+                    }
+                }
+            }
+        }
+        if (!path_ok) break;
+        if (pump_local_create(&out->pump, pth, req->pump_name ?: "oneshot")) { unlink(pth); break; }
+        strlcpy(out->shared_path, pth, sizeof out->shared_path);
+        out->pump.has_custom = 1; out->pump.delta = delta; out->pump.sign = inject_oneshot_sign;
+        g_slowerr = 0;
+        if (pump_build(&out->pump, os_slow_caller, &delta, A, os_there_delta(delta, pump_own("_dispatch_main_q"))) || g_slowerr) break;
+        rc = 0;
+    } while (0);
+
+    int rr = os_slow_restore();
+    g_os_E1 = MACH_PORT_NULL;
+    if (rc || rr) { req->rc = -1; return; }
+    req->rc = 0;
+}
+
+int inject_oneshot_open(const char *exec_name, const char *bundle_id, const char *pump_name, inj_oneshot_t *out) {
+    if (!exec_name || !out) return -1;
+    memset(out, 0, sizeof *out);
+    pthread_mutex_lock(&g_os_lock);
+    os_req_t req = { exec_name, bundle_id, pump_name, out, -1 };
+    g_os_req = &req;
+    kernel_run(os_kernel_hook);
+    g_os_req = NULL;
+    if (req.rc) inject_oneshot_close(out);
+    pthread_mutex_unlock(&g_os_lock);
+    return req.rc;
+}
+
+void inject_oneshot_close(inj_oneshot_t *ctx) {
+    if (!ctx) return;
+    if (ctx->pump.T && ctx->pump.L && ctx->pump.rsrc) {
+        if (ctx->borrowed_thread_port) {
+            pump_call(&ctx->pump, inject_oneshot_fn(ctx, "thread_set_exception_ports"), 5,
+                      ctx->borrowed_thread_port, (uint64_t)(EXC_MASK_BAD_ACCESS | EXC_MASK_GUARD), 0ull, (uint64_t)EXCEPTION_DEFAULT, 6ull);
+            extern mach_port_t mach_task_self_;
+            uint64_t sp = 0, st = 0; uint32_t *sl = pump_scratch(&ctx->pump, 16, &st);
+            pump_call(&ctx->pump, inject_oneshot_fn(ctx, "memcpy"), 3, st, inject_oneshot_there(ctx, (uint64_t)&mach_task_self_), 4ull);
+            sp = sl[0];
+            if (sp) pump_call(&ctx->pump, inject_oneshot_fn(ctx, "mach_port_deallocate"), 2, sp, ctx->borrowed_thread_port);
+        }
+        pump_call(&ctx->pump, inject_oneshot_fn(ctx, "dispatch_source_cancel"), 1, ctx->pump.rsrc);
+        usleep(50000);
+    }
+    if (ctx->pump.L && ctx->pump.L != MAP_FAILED) munmap(ctx->pump.L, PUMP_SIZE);
+    if (ctx->pump.fd > 0) close(ctx->pump.fd);
+    if (ctx->shared_path[0]) unlink(ctx->shared_path);
+    if (ctx->excport != MACH_PORT_NULL) mach_port_destroy(mach_task_self(), ctx->excport);
+    memset(ctx, 0, sizeof *ctx);
+}
+#endif
+

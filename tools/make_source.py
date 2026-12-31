@@ -32,6 +32,8 @@ for name in sorted(os.listdir(tweaks)) if os.path.isdir(tweaks) else []:
     if any(q['id'] == p['id'] for q, _, _ in packages): die(f'{name}: the id {p["id"]} is used twice')
     if p.get('only') not in (None, 'duo', 'bar'): die(f'{name}: "only" is "duo" (the two-display iPhone) or "bar" (every other device)')
     if 'app' in p and not (isinstance(p['app'], str) and re.fullmatch(r'[A-Za-z0-9.-]+', p['app'])): die(f'{name}: "app" is the bundle identifier of the app the tweak runs in')
+    if 'preinstall' in p and not isinstance(p['preinstall'], bool): die(f'{name}: "preinstall" must be true or false')
+    if 'defaultOn' in p and not isinstance(p['defaultOn'], bool): die(f'{name}: "defaultOn" must be true or false')
     js = os.path.join(d, 'tweak.js')
     if not os.path.isfile(js): die(f'{name}: no tweak.js')
     for r in p.get('prefs', []):
@@ -42,7 +44,7 @@ for name in sorted(os.listdir(tweaks)) if os.path.isdir(tweaks) else []:
 if not packages: die('no tweak found in ' + tweaks)
 src_icon = os.path.join(a.folder, src.get('icon', 'icon.png'))
 b64 = lambda path: base64.b64encode(open(path, 'rb').read()).decode()
-INDEX = ('id', 'name', 'version', 'author', 'description', 'section', 'only', 'app')
+INDEX = ('id', 'name', 'version', 'author', 'description', 'section', 'only', 'app', 'preinstall', 'defaultOn')
 
 if a.inline:
     repo = {'name': src['name'], 'description': src.get('description', ''), 'packages': []}

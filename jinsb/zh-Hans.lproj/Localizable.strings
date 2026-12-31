@@ -143,3 +143,14 @@
 "The injection failed. Open jinsb to see the log." = "注入失败。请打开 jinsb 查看日志。";
 "iOS does not let jinsb run in the background. Open jinsb instead." = "iOS 不允许 jinsb 在后台运行。请直接打开 jinsb。";
 "Starts the tweaks without opening jinsb." = "无需打开 jinsb 即可启动插件。";
+
+"CarPlay" = "CarPlay";
+"CarPlay (No Siri)" = "CarPlay（免 Siri）";
+"Applying CarPlay fix…" = "正在应用 CarPlay 修复…";
+"Bypass Siri requirement until car disconnects" = "在断开车辆连接前绕过 Siri 检查";
+"Runs directly on the CarPlay process when connected (works with or without Inject first)." = "连接 CarPlay 时直接作用于 CarPlay 进程（无需先点击注入）。";
+"CarPlay works without Siri until the car disconnects." = "CarPlay 已绕过 Siri 限制，断开车辆连接前有效。";
+"CarPlay is not running right now. Connect to your car so the display shows CarPlay Not Available, then tap again." = "当前未检测到 CarPlay 进程。请连接车辆并在车载屏幕显示“CarPlay 不可用”后重试。";
+"This iOS version has no CarPlay Siri check jinsb knows." = "此 iOS 版本不包含 jinsb 支持的 CarPlay Siri 检查。";
+"Could not attach to CarPlay. Check the Log tab for details." = "无法附加到 CarPlay 进程，请查看“日志”标签页。";
+"Wait for the current injection to finish first." = "请等待当前注入完成。";

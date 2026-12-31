@@ -1,0 +1,10 @@
+{
+  "id": "com.34306.notodayview",
+  "name": "Disable Today View",
+  "version": "1.0",
+  "author": "LoveRecompWithAI",
+  "section": "Home Screen",
+  "preinstall": true,
+  "defaultOn": false,
+  "description": "Hides the leftmost Widgets (Today View) page and disables swiping onto it. Switch on or off live without a respring."
+}

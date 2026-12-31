@@ -19,6 +19,7 @@ typedef struct Pump {
     off_t end;                              // end of the file: a turn is triggered by appending one byte (the token)
     int patient;                            // > 0: the next turn is a wait that is not expected to end soon (number of such waits in a row)
     pthread_mutex_t lock; char path[200]; const char *name;
+    int has_custom; int64_t delta; uint64_t (*sign)(uint64_t addr); uint64_t rsrc;
 } Pump;
 
 // A caller used while a pump is being built: runs fn(a[0..7]) in the target. fn is a plain address. retain = 1: the

@@ -1,0 +1,32 @@
+{
+  "id": "com.34306.fastlockx",
+  "name": "FastLockX",
+  "version": "2.0",
+  "author": "LoveRecompWithAI",
+  "section": "Lock Screen",
+  "preinstall": true,
+  "defaultOn": false,
+  "description": "Automatically dismisses the Lock Screen as soon as Face ID authenticates while keeping Notification Center open when swiped down unlocked.",
+  "prefs": [
+    {
+      "key": "pulse",
+      "title": "Pulse biometric retry",
+      "kind": "switch",
+      "default": true
+    },
+    {
+      "key": "retry",
+      "title": "Retry interval (s)",
+      "kind": "slider",
+      "min": 0.2,
+      "max": 1.5,
+      "step": 0.05,
+      "default": 0.3
+    },
+    {
+      "key": "n1",
+      "title": "Runs natively inside SpringBoard via JavaScriptCore observers so unlock dismissal stays instant even when jinsb rests in the background.",
+      "kind": "note"
+    }
+  ]
+}

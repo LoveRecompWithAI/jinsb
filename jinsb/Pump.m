@@ -68,12 +68,16 @@ uint64_t pump_fn(const char *name) {
 }
 // ___invoking___ is not exported: it is the BL target inside -[NSInvocation invokeUsingIMP:] that starts with
 // pacibsp ... str x1, [sp]
-uint64_t pump_invoking(void) {
-    static uint64_t r; if (r) return inj_there(r);
+static uint64_t pump_invoking_own(void) {
+    static uint64_t r; if (r) return r;
     const uint32_t *imp = (const uint32_t *)((uint64_t)class_getMethodImplementation(NSInvocation.class, NSSelectorFromString(@"invokeUsingIMP:")) & USTRIP);
     for (int i = 0; i < 0x100; i++) { uint32_t w = imp[i]; if ((w & 0xfc000000) != 0x94000000) continue;
         int32_t off = (int32_t)(w << 6) >> 6; const uint32_t *t = imp + i + off;
         if (t[0] == 0xd503237f && t[4] == 0xf90003e1) { if (r && r != (uint64_t)t) return 0; r = (uint64_t)t; } }
+    return r;
+}
+uint64_t pump_invoking(void) {
+    uint64_t r = pump_invoking_own();
     return r ? inj_there(r) : 0;
 }
 
@@ -90,22 +94,33 @@ void *pump_scratch(Pump *p, size_t n, uint64_t *t) {
 void pump_scratch_reset(Pump *p) { p->scratch = PUMP_SCRATCH; }
 uint64_t pump_cstr(Pump *p, const char *s) { uint64_t t; char *l = pump_scratch(p, strlen(s) + 1, &t); strcpy(l, s); return t; }
 
+static uint64_t p_there(Pump *p, uint64_t own) {
+    if (!p || !p->has_custom) return inj_there(own);
+    uint64_t n, lo = cache_lo(&n), a = own & USTRIP;
+    return lo && a >= lo && a < lo + n ? own + (uint64_t)p->delta : own;
+}
+static uint64_t p_sign(Pump *p, uint64_t addr) {
+    return (p && p->sign) ? p->sign(addr) : g_pump_sign(addr);
+}
+static uint64_t p_sym(Pump *p, const char *name) { return p_there(p, pump_own(name)); }
+static uint64_t p_invoking(Pump *p) { uint64_t r = pump_invoking_own(); return r ? p_there(p, r) : 0; }
+
 static uint64_t C(pump_caller call, void *ctx, uint64_t fn, int retain, int n, ...) {
     uint64_t a[8] = {0}; va_list ap; va_start(ap, n); for (int i = 0; i < n && i < 8; i++) a[i] = va_arg(ap, uint64_t); va_end(ap);
     return call(ctx, fn, a, retain);
 }
-#define SEL_(s) inj_there((uint64_t)(void *)sel_registerName(s))
-#define CLS_(s) inj_there((uint64_t)(__bridge void *)objc_getClass(s))
+#define PSEL_(p, s) p_there((p), (uint64_t)(void *)sel_registerName(s))
+#define PCLS_(p, s) p_there((p), (uint64_t)(__bridge void *)objc_getClass(s))
 
 int pump_build(Pump *p, pump_caller call, void *ctx, uint64_t path_in_target, uint64_t queue) {
-    uint64_t msg = pump_sym("objc_msgSend"), inv = pump_invoking(); if (!inv) { L(@"[PUMP] ___invoking___ not found"); return -1; }
-    uint64_t fd = C(call, ctx, pump_sym("open"), 0, 3, path_in_target, (uint64_t)O_RDWR, 0ull);
+    uint64_t msg = p_sym(p, "objc_msgSend"), inv = p_invoking(p); if (!inv) { L(@"[PUMP] ___invoking___ not found"); return -1; }
+    uint64_t fd = C(call, ctx, p_sym(p, "open"), 0, 3, path_in_target, (uint64_t)O_RDWR, 0ull);
     if (fd > 100000) { L(@"[PUMP] %s: the target cannot open the shared file (0x%llx)", p->name, fd); return -1; }
     p->rfd = fd;
-    uint64_t T = p->T = C(call, ctx, pump_sym("mmap"), 0, 6, 0ull, (uint64_t)PUMP_SIZE, 3ull, 1ull, fd, 0ull);
+    uint64_t T = p->T = C(call, ctx, p_sym(p, "mmap"), 0, 6, 0ull, (uint64_t)PUMP_SIZE, 3ull, 1ull, fd, 0ull);
     if (!T || T == ~0ull) { L(@"[PUMP] %s: mmap failed in the target", p->name); return -1; }
-    uint64_t inv_s = g_pump_sign(inv), setarg = SEL_("setArgument:atIndex:");
-    uint64_t sig = C(call, ctx, msg, 1, 3, CLS_("NSMethodSignature"), SEL_("signatureWithObjCTypes:"), pump_cstr(p, "QQQQQQQQQ")); if (!sig) return -1;
+    uint64_t inv_s = p_sign(p, inv), setarg = PSEL_(p, "setArgument:atIndex:");
+    uint64_t sig = C(call, ctx, msg, 1, 3, PCLS_(p, "NSMethodSignature"), PSEL_(p, "signatureWithObjCTypes:"), pump_cstr(p, "QQQQQQQQQ")); if (!sig) return -1;
     // The trigger. A turn must run exactly once, and never without a trigger: a run on its own repeats the previous
     // turn - a call made twice, an object released twice (SpringBoard crash in objc_release, 12:32), and for the
     // exception exchange a second reply plus a receive that swallows the next exception (SpringBoard's main thread
@@ -114,7 +129,7 @@ int pump_build(Pump *p, pump_caller call, void *ctx, uint64_t path_in_target, ui
     // alone still now and then inside SpringBoard. So the trigger is a token: this app appends one byte to the file,
     // a READ source in the target fires while its descriptor is not at the end of the file, and the first call of
     // every run reads exactly one byte. No unread byte, no run.
-    if ((int64_t)C(call, ctx, pump_sym("lseek"), 0, 3, fd, 0ull, 2ull /* SEEK_END */) < 0) { L(@"[PUMP] %s: lseek failed in the target", p->name); return -1; }
+    if ((int64_t)C(call, ctx, p_sym(p, "lseek"), 0, 3, fd, 0ull, 2ull /* SEEK_END */) < 0) { L(@"[PUMP] %s: lseek failed in the target", p->name); return -1; }
     uint64_t slots[PUMP_K + 3]; uint64_t *tab = (uint64_t *)(p->L + PTRS);
     // Loop mode (every queue but the main queue): the dispatch source costs a trip through libdispatch's event thread
     // and a hand-over to a worker per turn. Instead the turn list ends by queueing itself again, and its first call
@@ -122,10 +137,10 @@ int pump_build(Pump *p, pump_caller call, void *ctx, uint64_t path_in_target, ui
     // the queue's thread sits in that kevent() between turns and is woken directly by this app's write. The second
     // call reads the token as before. No byte, no return from kevent(), no run - also when this app is gone.
     int loop = 0; uint64_t kq = 0, evbuf = 0;
-    if (queue != pump_sym("_dispatch_main_q") && g_pump_loop) {
-        kq = C(call, ctx, pump_sym("kqueue"), 0, 0); evbuf = C(call, ctx, pump_sym("malloc"), 0, 1, 128ull);
+    if (queue != p_sym(p, "_dispatch_main_q") && g_pump_loop) {
+        kq = C(call, ctx, p_sym(p, "kqueue"), 0, 0); evbuf = C(call, ctx, p_sym(p, "malloc"), 0, 1, 128ull);
         struct kevent ch; EV_SET(&ch, fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, NULL); uint64_t tch; void *lch = pump_scratch(p, sizeof ch, &tch); memcpy(lch, &ch, sizeof ch);
-        int e = kq < 100000 && evbuf ? (int32_t)C(call, ctx, pump_sym("kevent"), 0, 6, kq, tch, 1ull, 0ull, 0ull, 0ull) : -1;
+        int e = kq < 100000 && evbuf ? (int32_t)C(call, ctx, p_sym(p, "kevent"), 0, 6, kq, tch, 1ull, 0ull, 0ull, 0ull) : -1;
         if (!e) loop = 1; else L(@"[PUMP] %s: no kqueue in the target (0x%llx, %d) - dispatch source instead", p->name, kq, e);
     }
     int nel = PUMP_K + 1 + 2 * loop;        // (loop mode: the wait) token call, PUMP_K slots, (loop mode: the call that queues the next turn)
@@ -133,35 +148,36 @@ int pump_build(Pump *p, pump_caller call, void *ctx, uint64_t path_in_target, ui
     // buffer is a page of the file it reads holds the file's lock while the copy faults on that page, and when the
     // page has to come from the file again the fault waits for that lock for ever. Seen 2026-11-20 15:54: the pump's
     // thread stuck in read(), the dead-man's thread behind it, SpringBoard killed by its watchdog after 60 s.
-    uint64_t tokbuf = C(call, ctx, pump_sym("malloc"), 0, 1, 64ull); if (!tokbuf) { L(@"[PUMP] %s: no token buffer in the target", p->name); return -1; }
+    uint64_t tokbuf = C(call, ctx, p_sym(p, "malloc"), 0, 1, 64ull); if (!tokbuf) { L(@"[PUMP] %s: no token buffer in the target", p->name); return -1; }
     { uint64_t *f = (uint64_t *)(p->L + TOK_FR); memset(f, 0, PUMP_FRAME); f[0] = fd; f[1] = tokbuf; f[2] = 1; }
     { uint64_t *f = (uint64_t *)(p->L + KQ_FR); memset(f, 0, PUMP_FRAME); f[0] = kq; f[3] = evbuf; f[4] = 1; }          // kevent(kq, NULL, 0, evbuf, 1, NULL)
-    uint64_t invoke_s = g_pump_sign(inj_there((uint64_t)class_getMethodImplementation(NSInvocation.class, @selector(invoke)) & USTRIP));
+    uint64_t invoke_s = p_sign(p, p_there(p, (uint64_t)class_getMethodImplementation(NSInvocation.class, @selector(invoke)) & USTRIP));
     for (int i = 0; i < nel + 1; i++) {         // the elements of the list, then the master invocation that runs them
-        uint64_t iv = C(call, ctx, msg, 1, 3, CLS_("NSInvocation"), SEL_("invocationWithMethodSignature:"), sig); if (!iv) return -1;
+        uint64_t iv = C(call, ctx, msg, 1, 3, PCLS_(p, "NSInvocation"), PSEL_(p, "invocationWithMethodSignature:"), sig); if (!iv) return -1;
         uint64_t *v = tab + 8 * i, arr = 0;
         int j = i - loop;                       // position without the wait: 0 token, 1..PUMP_K slots
-        if (loop && i == 0) { v[0] = g_pump_sign(pump_sym("kevent")); v[1] = T + KQ_RET; v[2] = T + KQ_FR; v[3] = PUMP_FRAME; slots[i] = iv; }
-        else if (j == 0) { v[0] = g_pump_sign(pump_sym("read")); v[1] = T + TOK_RET; v[2] = T + TOK_FR; v[3] = PUMP_FRAME; slots[i] = iv; }
+        if (loop && i == 0) { v[0] = p_sign(p, p_sym(p, "kevent")); v[1] = T + KQ_RET; v[2] = T + KQ_FR; v[3] = PUMP_FRAME; slots[i] = iv; }
+        else if (j == 0) { v[0] = p_sign(p, p_sym(p, "read")); v[1] = T + TOK_RET; v[2] = T + TOK_FR; v[3] = PUMP_FRAME; slots[i] = iv; }
         else if (j <= PUMP_K) { v[0] = inv_s; v[1] = T + SLOT(j - 1) + O_R0; v[2] = T + SLOT(j - 1) + O_VAR; v[3] = PUMP_FRAME; slots[i] = iv; }
-        else if (i < nel) { v[0] = g_pump_sign(pump_sym("dispatch_async_f")); v[1] = T + RQ_RET; v[2] = T + RQ_FR; v[3] = PUMP_FRAME; slots[i] = iv; }      // (its frame is filled in below, when the master exists)
+        else if (i < nel) { v[0] = p_sign(p, p_sym(p, "dispatch_async_f")); v[1] = T + RQ_RET; v[2] = T + RQ_FR; v[3] = PUMP_FRAME; slots[i] = iv; }      // (its frame is filled in below, when the master exists)
         else {
             memcpy(tab + 60, slots, 8 * nel);
-            arr = C(call, ctx, msg, 0, 4, C(call, ctx, msg, 0, 2, CLS_("NSArray"), SEL_("alloc")), SEL_("initWithObjects:count:"), T + PTRS + 8 * 60, (uint64_t)nel); if (!arr) return -1;
-            v[0] = arr; v[1] = SEL_("makeObjectsPerformSelector:withObject:"); v[2] = SEL_("invokeUsingIMP:"); v[3] = inv_s;
+            arr = C(call, ctx, msg, 0, 4, C(call, ctx, msg, 0, 2, PCLS_(p, "NSArray"), PSEL_(p, "alloc")), PSEL_(p, "initWithObjects:count:"), T + PTRS + 8 * 60, (uint64_t)nel); if (!arr) return -1;
+            v[0] = arr; v[1] = PSEL_(p, "makeObjectsPerformSelector:withObject:"); v[2] = PSEL_(p, "invokeUsingIMP:"); v[3] = inv_s;
         }
         for (uint64_t k = 0; k < 4; k++) C(call, ctx, msg, 0, 4, iv, setarg, T + PTRS + 8 * (8 * i + k), k);
         if (i == nel && loop) {
             uint64_t *f = (uint64_t *)(p->L + RQ_FR); memset(f, 0, PUMP_FRAME); f[0] = queue; f[1] = iv; f[2] = invoke_s;
-            C(call, ctx, pump_sym("dispatch_async_f"), 0, 3, queue, iv, invoke_s);          // the first turn: from now on the queue's thread waits in read()
+            C(call, ctx, p_sym(p, "dispatch_async_f"), 0, 3, queue, iv, invoke_s);          // the first turn: from now on the queue's thread waits in read()
         } else if (i == nel) {
-            uint64_t src = C(call, ctx, pump_sym("dispatch_source_create"), 0, 4, pump_sym("_dispatch_source_type_read"), fd, 0ull, queue); if (!src) return -1;
-            C(call, ctx, pump_sym("dispatch_set_context"), 0, 2, src, iv);
-            C(call, ctx, pump_sym("dispatch_source_set_event_handler_f"), 0, 2, src, invoke_s);
-            C(call, ctx, pump_sym("dispatch_resume"), 0, 1, src);
+            uint64_t src = C(call, ctx, p_sym(p, "dispatch_source_create"), 0, 4, p_sym(p, "_dispatch_source_type_read"), fd, 0ull, queue); if (!src) return -1;
+            p->rsrc = src;
+            C(call, ctx, p_sym(p, "dispatch_set_context"), 0, 2, src, iv);
+            C(call, ctx, p_sym(p, "dispatch_source_set_event_handler_f"), 0, 2, src, invoke_s);
+            C(call, ctx, p_sym(p, "dispatch_resume"), 0, 1, src);
         }
     }
-    p->nop = pump_fn("objc_retain"); return 0;
+    p->nop = p_sign(p, p_sym(p, "objc_retain")); return 0;
 }
 
 // Called (main thread only) while a call waits for the target. A hook that fires in the target during that call has

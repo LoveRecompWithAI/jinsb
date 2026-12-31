@@ -20,3 +20,21 @@ void inject_set_target(NSString *executable, NSString *bundle, NSString *contain
 int inject_app_channel(void);               // after the kernel session, once the app is opened: 0 = channel and exception port stand
 int inj_target_alive(void);                 // 0 = the app's process has ended
 NSString *inj_target_bundle(void);          // nil = SpringBoard
+
+#ifndef RL_APP_ENGINE
+typedef struct {
+    Pump pump;
+    mach_port_t excport;
+    uint64_t pid;
+    uint64_t borrowed_thread_port;
+    int64_t delta;
+    int not_found;
+    char shared_path[256];
+} inj_oneshot_t;
+
+int inject_oneshot_open(const char *exec_name, const char *bundle_id, const char *pump_name, inj_oneshot_t *out);
+uint64_t inject_oneshot_sign(uint64_t addr);
+uint64_t inject_oneshot_there(const inj_oneshot_t *ctx, uint64_t own);
+uint64_t inject_oneshot_fn(const inj_oneshot_t *ctx, const char *name);
+void inject_oneshot_close(inj_oneshot_t *ctx);
+#endif
