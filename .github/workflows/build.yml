@@ -37,9 +37,10 @@ jobs:
 
       - name: Build jinsb (arm64e)
         run: |
+          SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
           xcodebuild -project jinsb.xcodeproj -scheme jinsb -configuration Release -sdk iphoneos \
             -derivedDataPath build/DerivedData \
-            ARCHS=arm64e ONLY_ACTIVE_ARCH=NO \
+            ARCHS=arm64e ONLY_ACTIVE_ARCH=NO IPHONEOS_DEPLOYMENT_TARGET="$SDK_VER" \
             DEVELOPMENT_TEAM="" PRODUCT_BUNDLE_IDENTIFIER="com.34306.jinsb" \
             CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
             build
