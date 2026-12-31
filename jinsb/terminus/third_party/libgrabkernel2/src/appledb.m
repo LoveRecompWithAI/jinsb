@@ -16,7 +16,14 @@
 #define BASE_URL @"https://api.appledb.dev/ios/"
 #define ALL_VERSIONS BASE_URL @"main.json.xz"
 
-NSArray *hostsNeedingAuth = @[@"adcdownload.apple.com", @"download.developer.apple.com", @"developer.apple.com"];
+static NSString *const kHostsNeedingAuth[] = {@"adcdownload.apple.com", @"download.developer.apple.com", @"developer.apple.com"};
+static inline BOOL hostNeedsAuth(NSString *host) {
+    if (!host) return NO;
+    for (size_t i = 0; i < sizeof(kHostsNeedingAuth) / sizeof(kHostsNeedingAuth[0]); i++) {
+        if ([kHostsNeedingAuth[i] isEqualToString:host]) return YES;
+    }
+    return NO;
+}
 
 static inline NSString *apiURLForBuild(NSString *osStr, NSString *build) {
     return [NSString stringWithFormat:@"https://api.appledb.dev/ios/%@;%@.json", osStr, build];
@@ -84,7 +91,7 @@ static NSString *bestLinkFromSources(NSArray<NSDictionary<NSString *, id> *> *so
 
         for (NSDictionary<NSString *, id> *link in source[@"links"]) {
             NSURL *url = [NSURL URLWithString:link[@"url"]];
-            if ([hostsNeedingAuth containsObject:url.host]) {
+            if (hostNeedsAuth(url.host)) {
                 DBGLOG("Skipping link that needs authentication: %s\n", url.absoluteString.UTF8String);
                 continue;
             }
@@ -184,7 +191,7 @@ static void appendCandidates(NSMutableArray<NSDictionary *> *out, NSArray<NSDict
             if ([type isEqualToString:@"ota"] && (source[@"prerequisiteBuild"] != nil) != delta) continue;
             for (NSDictionary<NSString *, id> *link in source[@"links"]) {
                 NSURL *url = [NSURL URLWithString:link[@"url"]];
-                if (!url || [hostsNeedingAuth containsObject:url.host] || ![link[@"active"] boolValue]) continue;
+                if (!url || hostNeedsAuth(url.host) || ![link[@"active"] boolValue]) continue;
                 [out addObject:@{@"url": link[@"url"], @"ota": @([type isEqualToString:@"ota"])}];
             }
         }
